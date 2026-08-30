@@ -1,0 +1,189 @@
+name: pks-lakehouse
+
+networks:
+  lakehouse:
+    driver: bridge
+
+volumes:
+  minio_data:
+  postgres_data:
+
+services:
+
+  # ---------------------------------------------------------------------
+  # MinIO - S3-kompatibler Objektspeicher
+  # ---------------------------------------------------------------------
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: pks-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "9000:9000"   # S3-API
+      - "9001:9001"   # Web-Konsole
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse
+
+  # Einmaliger Job: legt die benoetigten Buckets an
+  minio-init:
+    image: minio/mc:RELEASE.2024-11-05T11-29-45Z
+    container_name: pks-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
+      mc mb -p local/$${MINIO_BUCKET_LANDING} &&
+      mc mb -p local/$${MINIO_BUCKET_WAREHOUSE} &&
+      mc anonymous set download local/$${MINIO_BUCKET_LANDING} &&
+      echo 'Buckets erfolgreich angelegt.'
+      "
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_LANDING: ${MINIO_BUCKET_LANDING}
+      MINIO_BUCKET_WAREHOUSE: ${MINIO_BUCKET_WAREHOUSE}
+    networks:
+      - lakehouse
+
+  # ---------------------------------------------------------------------
+  # Postgres - Iceberg-Katalog (JDBC) + Superset-Metadaten-DB
+  # ---------------------------------------------------------------------
+  postgres:
+    image: postgres:16
+    container_name: pks-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: postgres
+      POSTGRES_ICEBERG_DB: ${POSTGRES_ICEBERG_DB}
+      POSTGRES_SUPERSET_DB: ${POSTGRES_SUPERSET_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse
+
+  # ---------------------------------------------------------------------
+  # Trino - SQL-Query-Engine
+  # ---------------------------------------------------------------------
+  trino:
+    image: trinodb/trino:465
+    container_name: pks-trino
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_ICEBERG_DB: ${POSTGRES_ICEBERG_DB}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_WAREHOUSE: ${MINIO_BUCKET_WAREHOUSE}
+      ICEBERG_CATALOG_NAME: ${ICEBERG_CATALOG_NAME}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/info"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    networks:
+      - lakehouse
+
+  # ---------------------------------------------------------------------
+  # Superset - BI / Visualisierung, spricht Trino per SQLAlchemy an
+  # ---------------------------------------------------------------------
+  superset:
+    build:
+      context: ./superset
+    container_name: pks-superset
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8088:8088"
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_SUPERSET_DB: ${POSTGRES_SUPERSET_DB}
+    volumes:
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py
+    networks:
+      - lakehouse
+
+  # Einmaliger Job: Superset-DB migrieren, Admin-User + Trino-Connection anlegen
+  superset-init:
+    build:
+      context: ./superset
+    container_name: pks-superset-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+      trino:
+        condition: service_healthy
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_SUPERSET_DB: ${POSTGRES_SUPERSET_DB}
+      SUPERSET_ADMIN_USER: ${SUPERSET_ADMIN_USER}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD}
+      SUPERSET_ADMIN_EMAIL: ${SUPERSET_ADMIN_EMAIL}
+      ICEBERG_CATALOG_NAME: ${ICEBERG_CATALOG_NAME}
+    volumes:
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py
+      - ./superset/superset-init.sh:/app/superset-init.sh
+      - ./superset/register_trino_connection.py:/app/register_trino_connection.py
+    entrypoint: ["/bin/bash", "/app/superset-init.sh"]
+    networks:
+      - lakehouse
+
+  # ---------------------------------------------------------------------
+  # Loader - erzeugt PKS-Testdaten, laedt sie nach MinIO (CSV+Parquet)
+  # und schreibt sie als Iceberg-Tabelle (Katalog = Postgres)
+  # ---------------------------------------------------------------------
+  loader:
+    build:
+      context: ./loader
+    container_name: pks-loader
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_LANDING: ${MINIO_BUCKET_LANDING}
+      MINIO_BUCKET_WAREHOUSE: ${MINIO_BUCKET_WAREHOUSE}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_ICEBERG_DB: ${POSTGRES_ICEBERG_DB}
+      ICEBERG_CATALOG_NAME: ${ICEBERG_CATALOG_NAME}
+    networks:
+      - lakehouse
